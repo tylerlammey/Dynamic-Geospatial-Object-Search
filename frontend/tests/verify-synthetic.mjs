@@ -178,13 +178,33 @@ try {
   assert.equal(await evaluate("!document.getElementById('top-k').disabled && !document.getElementById('fixed-result-count').classList.contains('hidden')"), true);
   assert.equal(searchRequests.at(-1).detection.enabled, false);
   assert.equal(searchRequests.at(-1).top_k, 3);
+  await evaluate("document.querySelector('[data-rank=\"2\"]').click(); document.getElementById('bookmark').click()");
+  await waitFor("document.getElementById('bookmark')?.textContent.includes('Remove bookmark')");
+  await evaluate("document.getElementById('bookmarks').click()");
+  await waitFor("document.querySelector('[data-bookmark]')");
+  await evaluate("document.querySelector('[data-bookmark]').click()");
+  assert.equal(await evaluate("document.querySelector('.selection-nav span').textContent"), 'Rank 2 of 3');
+  await evaluate("document.getElementById('next').click()");
+  assert.equal(await evaluate("document.querySelector('.selection-nav span').textContent"), 'Rank 3 of 3');
+
+  // Clear this fixture's history so the same saved chip has no active result list.
+  await evaluate("document.getElementById('history').click()");
+  await waitFor("document.querySelector('#clear-history:enabled')");
+  await evaluate("document.getElementById('clear-history').click(); document.getElementById('confirm-history').click()");
+  await waitFor("document.getElementById('dialog-title').textContent === 'Saved searches' && !document.querySelector('.result-card')");
+  await evaluate("document.getElementById('close-dialog').click(); document.getElementById('bookmarks').click()");
+  await waitFor("document.querySelector('[data-bookmark]')");
+  await evaluate("document.querySelector('[data-bookmark]').click()");
+  assert.equal(await evaluate("document.querySelector('.selection-nav span').textContent"), 'Saved rank 2');
+  assert.equal(await evaluate("document.getElementById('previous').disabled && document.getElementById('next').disabled"), true);
+  await waitFor("document.querySelector('.selected-preview')?.naturalWidth === 256");
   assert.equal(errors.length, 0, JSON.stringify(errors));
   assert.ok(requests.some(url => url.includes('/api/tiles/')), 'Real display tiles must be requested');
   const external = requests.filter(url => !(url.startsWith(origin + '/') || url.startsWith('blob:' + origin + '/') || url === 'about:blank' || url.startsWith('data:')));
   assert.equal(external.length, 0, `UI must remain offline: ${external.map(url => { const parsed = new URL(url); return parsed.origin + parsed.pathname; }).join(', ')}`);
   await writeFile(path.join(artifact, 'synthetic-report.json'), JSON.stringify({passed: true, synthetic: true,
-    sourceTiles: 2, vectorRows: 7, detectionResults: 6, similarityResults: 3, runtimeErrors: errors.length}, null, 2));
-  console.log('Synthetic UI smoke passed: real tiles/previews, mock detection refill and boxes, saved history, auth, no external requests.');
+    sourceTiles: 2, vectorRows: 7, detectionResults: 6, similarityResults: 3, bookmarkNavigation: true, runtimeErrors: errors.length}, null, 2));
+  console.log('Synthetic UI smoke passed: real tiles/previews, mock detection refill and boxes, saved history, bookmark navigation, auth, no external requests.');
 } finally {
   socket?.close();
   for (const task of pending.values()) clearTimeout(task.timeout);
