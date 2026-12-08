@@ -34,6 +34,9 @@ const pending = new Map();
 const errors = [];
 const requests = [];
 const searchRequests = [];
+const progressIds = [];
+const readFailures = new Map([['/api/search-progress', 1], ['/api/results', 1]]);
+let rejectNextResult = false;
 async function connect(url) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
@@ -105,6 +108,23 @@ try {
     const task = pending.get(message.id);
     if (task) { pending.delete(message.id); clearTimeout(task.timeout); message.error ? task.reject(new Error(message.error.message)) : task.resolve(message.result); }
     if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails);
+    if (message.method === 'Fetch.requestPaused') {
+      const {requestId, request} = message.params;
+      const url = new URL(request.url);
+      if (url.pathname === '/api/search-progress') progressIds.push(url.searchParams.get('id'));
+      const remaining = readFailures.get(url.pathname) ?? 0;
+      const invalidResult = rejectNextResult && url.pathname === '/api/results';
+      if (remaining > 0 || invalidResult) {
+        if (invalidResult) rejectNextResult = false;
+        else readFailures.set(url.pathname, remaining - 1);
+        void command('Fetch.fulfillRequest', {requestId, responseCode: invalidResult ? 400 : 503,
+          responseHeaders: [{name: 'Content-Type', value: 'application/json'}],
+          body: Buffer.from(JSON.stringify({error: invalidResult ? 'Saved result is unavailable' : 'Injected temporary connection failure'})).toString('base64'),
+        }).catch(error => errors.push(error.message));
+      } else {
+        void command('Fetch.continueRequest', {requestId}).catch(error => errors.push(error.message));
+      }
+    }
     if (message.method === 'Network.requestWillBeSent') {
       const request = message.params.request;
       requests.push(request.url);
@@ -116,13 +136,22 @@ try {
   await command('Runtime.enable');
   await command('Page.enable');
   await command('Network.enable');
+  await command('Fetch.enable', {patterns: [
+    {urlPattern: `${origin}/api/search-progress?*`}, {urlPattern: `${origin}/api/results?*`},
+  ]});
   await command('Emulation.setDeviceMetricsOverride', {width: 1440, height: 960, deviceScaleFactor: 1, mobile: false});
   await command('Page.navigate', {url: `${origin}/?view=${lon},${lat},18#${session.token}`});
   await waitFor("document.getElementById('coverage-text')?.textContent.includes('2 of 2') && document.querySelector('.leaflet-tile-loaded')");
   await waitFor("document.getElementById('synthetic-banner') && !document.getElementById('synthetic-banner').classList.contains('hidden')");
   assert.equal(await evaluate("document.getElementById('top-k').disabled && document.getElementById('fixed-result-count').classList.contains('hidden')"), true);
   await evaluate("document.getElementById('query').value='synthetic patterns'; document.getElementById('top-k').value='3'; document.getElementById('search-form').requestSubmit()");
+  await waitFor("!document.getElementById('search-recovery').classList.contains('hidden')");
   await waitFor("document.querySelectorAll('.result-card').length===6");
+  assert.equal(searchRequests.length, 1, 'Automatic retries must reuse the submitted search');
+  assert.equal(new Set(progressIds).size, 1);
+  assert.equal(readFailures.get('/api/search-progress'), 0);
+  assert.equal(readFailures.get('/api/results'), 0);
+  assert.equal(await evaluate("document.getElementById('search-recovery').classList.contains('hidden')"), true);
   assert.equal(searchRequests.at(-1).detection.enabled, true);
   assert.ok(!Object.hasOwn(searchRequests.at(-1), 'top_k'));
   assert.match(await evaluate("document.querySelector('.result-card .box-confidence')?.textContent"), /0\.920 box confidence/);
@@ -198,13 +227,35 @@ try {
   assert.equal(await evaluate("document.querySelector('.selection-nav span').textContent"), 'Saved rank 2');
   assert.equal(await evaluate("document.getElementById('previous').disabled && document.getElementById('next').disabled"), true);
   await waitFor("document.querySelector('.selected-preview')?.naturalWidth === 256");
+
+  // A longer interruption offers manual recovery for the same task.
+  const searchesBefore = searchRequests.length;
+  const pollsBefore = progressIds.length;
+  readFailures.set('/api/search-progress', Infinity);
+  await evaluate("document.getElementById('query').value='retry fixture'; document.getElementById('search-form').requestSubmit()");
+  await waitFor("!document.getElementById('retry-search-status').classList.contains('hidden')");
+  assert.equal(await evaluate("document.getElementById('search-button').disabled"), true);
+  assert.equal(progressIds.length - pollsBefore, 4, 'Automatic status retries must stop after three retries');
+  readFailures.delete('/api/search-progress');
+  await evaluate("document.getElementById('retry-search-status').click()");
+  await waitFor("document.querySelectorAll('.result-card').length===3 && !document.getElementById('search-button').disabled");
+  assert.equal(await evaluate("document.getElementById('search-recovery').classList.contains('hidden')"), true);
+  assert.equal(searchRequests.length, searchesBefore + 1, 'Manual retry must reuse the submitted search');
+  assert.equal(new Set(progressIds.slice(pollsBefore)).size, 1);
+
+  // A definitive failure after completion releases the search controls.
+  rejectNextResult = true;
+  await evaluate("document.getElementById('query').value='missing result fixture'; document.getElementById('search-form').requestSubmit()");
+  await waitFor("document.getElementById('toast').textContent === 'Saved result is unavailable'");
+  assert.equal(await evaluate("!document.getElementById('search-button').disabled && document.getElementById('search-recovery').classList.contains('hidden')"), true);
   assert.equal(errors.length, 0, JSON.stringify(errors));
   assert.ok(requests.some(url => url.includes('/api/tiles/')), 'Real display tiles must be requested');
   const external = requests.filter(url => !(url.startsWith(origin + '/') || url.startsWith('blob:' + origin + '/') || url === 'about:blank' || url.startsWith('data:')));
   assert.equal(external.length, 0, `UI must remain offline: ${external.map(url => { const parsed = new URL(url); return parsed.origin + parsed.pathname; }).join(', ')}`);
   await writeFile(path.join(artifact, 'synthetic-report.json'), JSON.stringify({passed: true, synthetic: true,
-    sourceTiles: 2, vectorRows: 7, detectionResults: 6, similarityResults: 3, bookmarkNavigation: true, runtimeErrors: errors.length}, null, 2));
-  console.log('Synthetic UI smoke passed: real tiles/previews, mock detection refill and boxes, saved history, bookmark navigation, auth, no external requests.');
+    sourceTiles: 2, vectorRows: 7, detectionResults: 6, similarityResults: 3, bookmarkNavigation: true,
+    searchRecovery: true, runtimeErrors: errors.length}, null, 2));
+  console.log('Synthetic UI smoke passed: imagery, mock detection and boxes, saved history, bookmarks, search recovery, auth, no external requests.');
 } finally {
   socket?.close();
   for (const task of pending.values()) clearTimeout(task.timeout);

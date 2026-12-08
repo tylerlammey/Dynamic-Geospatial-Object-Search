@@ -8,7 +8,13 @@ export function authenticatedUrl(route: string): string {
   return `${route}${route.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
 }
 
-export async function api<T>(route: string, value?: unknown): Promise<T> {
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export async function api<T>(route: string, value?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(route, {
     method: value === undefined ? 'GET' : 'POST',
     headers: {
@@ -16,8 +22,11 @@ export async function api<T>(route: string, value?: unknown): Promise<T> {
       ...(value === undefined ? {} : {'Content-Type': 'application/json'}),
     },
     body: value === undefined ? undefined : JSON.stringify(value),
+    signal,
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `Local service returned ${response.status}`);
-  return data as T;
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new ApiError(response.status, data?.error || `Local service returned ${response.status}`);
+  }
+  return await response.json() as T;
 }

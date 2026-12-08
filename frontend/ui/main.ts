@@ -1,6 +1,6 @@
 import L from 'leaflet';
 import type {Chip, Configuration, DetectionBox, DetectionOptions, ResultSet, SearchProgress, Status} from './types';
-import {api, authenticatedUrl as url, token} from './api';
+import {api, ApiError, authenticatedUrl as url, token} from './api';
 import {createLocalTiles} from './local-tiles';
 import './style.css';
 
@@ -8,6 +8,8 @@ const $=<T extends HTMLElement=HTMLElement>(selector:string)=>{const value=docum
 const escape=(value:unknown)=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
 const state:{results:Chip[];session:ResultSet|null;selected:Chip|null;page:number;coverage:boolean;status:Status|null;config:Configuration|null;bookmarks:Chip[];task:string|null;allowPartial:boolean}={results:[],session:null,selected:null,page:0,coverage:false,status:null,config:null,bookmarks:[],task:null,allowPartial:false};
 const PAGE=20;
+const searchRetryDelays=[750,1500,3000];
+const searchReadTimeout=8000;
 let baseOnly=false;
 let showTileOutlines=false;
 let showPartialBoxes=false;
@@ -232,7 +234,10 @@ function select(row:Chip,zoom=true){
   if(zoom)map.fitBounds(chipBounds(row).pad(.9),{maxZoom:18,padding:[40,75]});
 }
 async function loadResults(identifier:string){
-  const results=await api<ResultSet>(`/api/results?id=${encodeURIComponent(identifier)}`);state.session=results;state.results=results.results;state.page=0;
+  showResults(await api<ResultSet>(`/api/results?id=${encodeURIComponent(identifier)}`));
+}
+function showResults(results:ResultSet){
+  state.session=results;state.results=results.results;state.page=0;
   if(results.detection?.enabled||results.results.some(row=>!!row.detection)){
     const confidence=new Map(results.results.map(row=>[row,strongestBox(row)?.score??-1]));
     state.results=[...results.results].sort((a,b)=>
@@ -316,10 +321,51 @@ $('#unload-model').addEventListener('click',()=>run(async()=>{
   try{await api('/api/model/unload',{});await refreshStatus();toast(state.config?.synthetic?'Mock model disabled.':'Model unloaded; the GPU is available again.');}
   finally{modelAction=false;renderStatus();}
 }));
-async function pollSearch(identifier:string){
-  const progress=await api<SearchProgress>(`/api/search-progress?id=${identifier}`);
-  if(progress.state==='complete'){state.task=null;$('#progress').classList.add('hidden');$<HTMLButtonElement>('#search-button').textContent='Search imagery';await loadResults(progress.result_id!);await refreshStatus();toast(`Search finished: ${state.results.length} results from a fixed published snapshot.`);return;}
-  if(progress.state==='error'){state.task=null;$('#progress').classList.add('hidden');$<HTMLButtonElement>('#search-button').textContent='Search imagery';renderStatus();throw new Error(progress.error);}
+const retrySearchStatus=$<HTMLButtonElement>('#retry-search-status');
+function finishSearch(){
+  state.task=null;
+  $('#search-recovery').classList.add('hidden');
+  retrySearchStatus.classList.add('hidden');
+  $('#progress').classList.add('hidden');
+  $('#search-button').textContent='Search imagery';
+  renderStatus();
+}
+async function pollSearch(identifier:string,attempt=0){
+  if(state.task!==identifier)return;
+  let progress:SearchProgress|undefined;
+  let results:ResultSet|undefined;
+  try{
+    progress=await api<SearchProgress>(`/api/search-progress?id=${encodeURIComponent(identifier)}`,undefined,AbortSignal.timeout(searchReadTimeout));
+    if(progress.state==='complete'&&progress.result_id){
+      results=await api<ResultSet>(`/api/results?id=${encodeURIComponent(progress.result_id)}`,undefined,AbortSignal.timeout(searchReadTimeout));
+    }
+  }catch(error){
+    // A missing/invalid task or an inaccessible result from a finished task cannot be recovered.
+    if(error instanceof ApiError&&(error.status===400||error.status===404||(error.status===403&&progress?.state==='complete'))){
+      finishSearch();
+      throw error;
+    }
+    const wait=searchRetryDelays[attempt];
+    $('#search-recovery').classList.remove('hidden');
+    if(wait!==undefined){
+      $('#search-recovery-message').textContent='Waiting to reconnect to the current search…';
+      window.setTimeout(()=>run(()=>pollSearch(identifier,attempt+1)),wait);
+    }else{
+      $('#search-recovery-message').textContent='Search status is unavailable. Retry to check the current search again.';
+      retrySearchStatus.classList.remove('hidden');
+    }
+    return;
+  }
+  if(progress.state==='complete'||progress.state==='error'){
+    finishSearch();
+    if(progress.state==='error')throw new Error(progress.error||'Search failed.');
+    if(!results)throw new Error('The completed search did not include results.');
+    showResults(results);
+    await refreshStatus();
+    toast(`Search finished: ${state.results.length} results from a fixed published snapshot.`);
+    return;
+  }
+  $('#search-recovery').classList.add('hidden');
   const scanned=progress.scanned_sources||0;const total=progress.searched_source_tiles||state.status?.published_sources||1;
   if(progress.state==='loading_detector'){
     notice('Loading LLMDet on the GPU…');
@@ -337,6 +383,13 @@ async function pollSearch(identifier:string){
   }
   window.setTimeout(()=>run(()=>pollSearch(identifier)),750);
 }
+retrySearchStatus.addEventListener('click',()=>{
+  const identifier=state.task;
+  if(!identifier||retrySearchStatus.classList.contains('hidden'))return;
+  retrySearchStatus.classList.add('hidden');
+  $('#search-recovery-message').textContent='Checking the current search…';
+  run(()=>pollSearch(identifier));
+});
 function updateSearchMode(){
   detection.enabled=$<HTMLInputElement>('#detect-objects').checked;
   $('#fixed-result-count').classList.toggle('hidden',detection.enabled);
