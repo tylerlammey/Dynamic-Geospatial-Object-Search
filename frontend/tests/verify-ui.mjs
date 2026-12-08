@@ -1,5 +1,4 @@
-// Live imagery UI verification, with intercepted example search results only.
-// No GPU query is attempted while the embedding/GPU locks are held.
+// Live imagery UI verification with simulated search, model, and history actions.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {mkdir,readFile,writeFile,readdir} from 'node:fs/promises';
@@ -13,32 +12,49 @@ for(const directory of [artifact,profile,path.join(front,'temp'),path.join(front
 const env={...process.env,PYTHONDONTWRITEBYTECODE:'1',GDAL_PAM_ENABLED:'NO',TEMP:path.join(front,'temp'),TMP:path.join(front,'temp')};
 const requireExisting=process.argv.includes('--existing-service');
 const autoService=process.argv.includes('--auto-service');
-let reuseService=false;let service;let serviceLog='';
+let service;let serviceLog='';
 let session;let edge;let pageSocket;let browserSocket;let origin;
 let id=0;const pending=new Map();const runtimeErrors=[];const requestUrls=[];const tileRequests=[];const mockSearchRequests=[];const mockHistoryClearRequests=[];const mockModelRequests=[];let mockResults=null;let mockHistoryCleared=false;let mockStatus=null;let mockModelState='unloaded';let modelLoadingPolls=0;
+const unexpectedWrites=[];
 function connection(url){return new Promise((resolve,reject)=>{const ws=new WebSocket(url);ws.onopen=()=>resolve(ws);ws.onerror=reject;});}
 function request(ws,method,params={}){return new Promise((resolve,reject)=>{const requestId=++id;const timeout=setTimeout(()=>{pending.delete(requestId);reject(new Error(`Timeout ${method}`));},20000);pending.set(requestId,{resolve,reject,timeout});ws.send(JSON.stringify({id:requestId,method,params}));});}
+function fulfillJson(requestId,responseCode,body){
+  return request(pageSocket,'Fetch.fulfillRequest',{
+    requestId,responseCode,responseHeaders:[{name:'Content-Type',value:'application/json'}],
+    body:Buffer.from(JSON.stringify(body)).toString('base64'),
+  });
+}
 function receive(event){const message=JSON.parse(event.data);if(message.id&&pending.has(message.id)){const p=pending.get(message.id);pending.delete(message.id);clearTimeout(p.timeout);message.error?p.reject(new Error(message.error.message)):p.resolve(message.result);}
   if(message.method==='Runtime.exceptionThrown')runtimeErrors.push(message.params.exceptionDetails);
   if(message.method==='Network.requestWillBeSent'){requestUrls.push(message.params.request.url);if(message.params.request.url.includes('/api/tiles/'))tileRequests.push(message.params.request.url);}
   if(message.method==='Fetch.requestPaused'){
-    const data=message.params;
-    if(mockResults&&data.request.url.endsWith('/api/model/load')){mockModelRequests.push(JSON.parse(data.request.postData));mockModelState='loading';modelLoadingPolls=0;void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:202,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify({state:'starting'})).toString('base64')});return;}
-    if(mockResults&&data.request.url.endsWith('/api/model/unload')){mockModelState='unloaded';void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify({state:'unloaded'})).toString('base64')});return;}
-    if(mockResults&&new URL(data.request.url).pathname==='/api/status'){if(mockModelState==='loading'&&++modelLoadingPolls>=3)mockModelState='ready';void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify({...mockStatus,busy:false,model:{state:mockModelState}})).toString('base64')});return;}
-    if(data.request.url.includes('/api/search-progress?')&&mockResults){void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify({state:'complete',result_id:'0123456789abcdef0123456789abcdef'})).toString('base64')});}
-    else if(data.request.url.endsWith('/api/search')&&data.request.method==='POST'&&mockResults){mockSearchRequests.push(JSON.parse(data.request.postData));void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:202,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify({task_id:'0123456789abcdef0123456789abcdef'})).toString('base64')});}
-    else if(data.request.url.includes('/api/results?')&&mockResults){void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify(mockResults)).toString('base64')});}
-    else if(data.request.url.endsWith('/api/history/clear')&&data.request.method==='POST'&&mockResults){mockHistoryClearRequests.push(JSON.parse(data.request.postData));mockHistoryCleared=true;void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify({removed_files:6,freed_bytes:2000000})).toString('base64')});}
-    else if(data.request.url.includes('/api/history')&&mockResults){void request(pageSocket,'Fetch.fulfillRequest',{requestId:data.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify(mockHistoryCleared?[]:[{id:'0123456789abcdef0123456789abcdef',query:'EXAMPLE TEST · baseball field',count:3,searched_source_tiles:250,total_source_tiles:3805,created_utc:Date.now()/1000}])).toString('base64')});}
-    else void request(pageSocket,'Fetch.continueRequest',{requestId:data.requestId});
+    const {requestId,request:data}=message.params;
+    const {pathname}=new URL(data.url);
+    if(data.method==='POST'){
+      // The UI can request gap-fill overview preparation during initial load.
+      if(pathname==='/api/overview/prepare'){void fulfillJson(requestId,202,{state:'starting'});return;}
+      if(mockResults&&pathname==='/api/model/load'){mockModelRequests.push(JSON.parse(data.postData));mockModelState='loading';modelLoadingPolls=0;void fulfillJson(requestId,202,{state:'starting'});return;}
+      if(mockResults&&pathname==='/api/model/unload'){mockModelState='unloaded';void fulfillJson(requestId,200,{state:'unloaded'});return;}
+      if(mockResults&&pathname==='/api/search'){mockSearchRequests.push(JSON.parse(data.postData));void fulfillJson(requestId,202,{task_id:'0123456789abcdef0123456789abcdef'});return;}
+      if(mockResults&&pathname==='/api/history/clear'){mockHistoryClearRequests.push(JSON.parse(data.postData));mockHistoryCleared=true;void fulfillJson(requestId,200,{removed_files:6,freed_bytes:2000000});return;}
+    }
+    if(data.method!=='GET'&&data.method!=='HEAD'){
+      unexpectedWrites.push(`${data.method} ${pathname}`);
+      void request(pageSocket,'Fetch.failRequest',{requestId,errorReason:'BlockedByClient'});
+      return;
+    }
+    if(mockResults&&pathname==='/api/status'){if(mockModelState==='loading'&&++modelLoadingPolls>=3)mockModelState='ready';void fulfillJson(requestId,200,{...mockStatus,busy:false,model:{state:mockModelState}});}
+    else if(mockResults&&pathname==='/api/search-progress'){void fulfillJson(requestId,200,{state:'complete',result_id:'0123456789abcdef0123456789abcdef'});}
+    else if(mockResults&&pathname==='/api/results'){void fulfillJson(requestId,200,mockResults);}
+    else if(mockResults&&pathname==='/api/history'){void fulfillJson(requestId,200,mockHistoryCleared?[]:[{id:'0123456789abcdef0123456789abcdef',query:'EXAMPLE TEST · baseball field',count:3,searched_source_tiles:250,total_source_tiles:3805,created_utc:Date.now()/1000}]);}
+    else void request(pageSocket,'Fetch.continueRequest',{requestId});
   }
 }
 async function evaluate(expression){const result=await request(pageSocket,'Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(result.exceptionDetails)throw new Error(JSON.stringify(result.exceptionDetails));return result.result.value;}
 async function click(selector){await evaluate(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('click',{bubbles:true}))`);}
 async function waitFor(expression,timeout=15000){for(let elapsed=0;elapsed<timeout;elapsed+=100){if(await evaluate(expression))return;await delay(100);}throw new Error(`UI condition timed out: ${expression}`);}
 async function screenshot(name){const image=await request(pageSocket,'Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(path.join(artifact,`${name}.png`),Buffer.from(image.data,'base64'));}
-async function api(route,body){return fetch(origin+route,{method:body===undefined?'GET':'POST',headers:{Authorization:`Bearer ${session.token}`,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});}
+async function api(route){return fetch(origin+route,{headers:{Authorization:`Bearer ${session.token}`}});}
 async function existingService(){
   for(const name of await readdir(path.join(front,'logs'))){
     if(!/^desktop-[a-f0-9-]+\.json$/.test(name))continue;
@@ -54,7 +70,7 @@ async function existingService(){
 }
 
 try{
-  if(requireExisting||autoService){session=await existingService();reuseService=!!session;}
+  if(requireExisting||autoService)session=await existingService();
   if(requireExisting&&!session)throw new Error('No available desktop service; --existing-service never starts another owner.');
   if(!session){
     service=spawn(path.join(root,'.venv/Scripts/python.exe'),['-B',path.join(front,'service/server.py'),'--frontend',front,'--ready-file',ready],{windowsHide:true,env,stdio:['ignore','ignore','pipe']});
@@ -77,7 +93,6 @@ try{
   assert.equal(chip.pixel_width,256);
   const preview=await api(`/api/preview?source=${encodeURIComponent(chip.source_uri)}&x=${chip.pixel_x}&y=${chip.pixel_y}`);assert.equal(preview.status,200);assert.equal(preview.headers.get('content-type'),'image/png');
   await writeFile(path.join(artifact,'actual-native-chip.png'),Buffer.from(await preview.arrayBuffer()));
-  if(status.busy){const blocked=await api('/api/search',{query:'baseball field',top_k:3});assert.equal(blocked.status,409);assert.match((await blocked.json()).error,/Embedding is running|A frontend search is already running/);}
   edge=spawn(process.env.FRONTEND_EDGE_PATH||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',['--headless=new','--disable-gpu','--remote-debugging-port=0',`--user-data-dir=${profile}`,`--disk-cache-dir=${path.join(profile,'cache')}`,'--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-component-update','--disable-sync','--disable-extensions','about:blank'],{windowsHide:true,env,stdio:'ignore'});
   let port;
   for(let attempt=0;attempt<200;attempt++){try{port=Number((await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]);if(port)break;}catch{}await delay(100);}
@@ -86,6 +101,7 @@ try{
   pageSocket=await connection(targets.find(t=>t.type==='page').webSocketDebuggerUrl);pageSocket.onmessage=receive;
   browserSocket=await connection(version.webSocketDebuggerUrl);browserSocket.onmessage=receive;
   await request(pageSocket,'Runtime.enable');await request(pageSocket,'Page.enable');await request(pageSocket,'Network.enable');
+  await request(pageSocket,'Fetch.enable',{patterns:[{urlPattern:`${origin}/api/*`}]});
   await request(pageSocket,'Emulation.setDeviceMetricsOverride',{width:1440,height:960,deviceScaleFactor:1,mobile:false});
   if(process.argv.includes('--overview')){
     assert.equal(status.overview.ready,true,'Prepare photographic imagery before checking the overview');
@@ -123,7 +139,6 @@ try{
   await click('#coverage-toggle');assert.equal(await evaluate("document.getElementById('coverage-toggle').getAttribute('aria-pressed')"),'true');await click('#coverage-toggle');
   mockResults={query:'EXAMPLE TEST · baseball field',run_fingerprint:status.run_fingerprint,results:[{...chip,rank:1,score:.3184,embedding_id:1},{...chip,chip_id:chip.chip_id+'-2',rank:2,score:.3147,embedding_id:2},{...chip,chip_id:chip.chip_id+'-3',rank:3,score:.311,embedding_id:3}],searched_source_tiles:250,total_source_tiles:3805,searched_chip_count:1000,searched_source_uris:[chip.source_uri],partial_collection:true,created_utc:Date.now()/1000};
   mockStatus={...status,overview:{...status.overview,ready:true}};
-  await request(pageSocket,'Fetch.enable',{patterns:[{urlPattern:'*/api/history*'},{urlPattern:'*/api/results*'},{urlPattern:'*/api/search*'},{urlPattern:'*/api/model/*'},{urlPattern:'*/api/status*'}]});
   await click('#history');await waitFor("!!document.querySelector('[data-history]')");await click('[data-history]');
   await waitFor("document.querySelectorAll('.result-card').length===3");
   await click('[data-rank="2"]');await waitFor("document.querySelector('.selection-nav').textContent.includes('Rank 2')");
@@ -179,18 +194,23 @@ try{
     await screenshot(`actual-imagery-${label}`);
   }
   assert.equal(runtimeErrors.length,0,JSON.stringify(runtimeErrors));
+  assert.deepEqual(unexpectedWrites,[],'Unexpected browser API writes were blocked');
   assert.ok(requestUrls.every(u=>u.startsWith(origin)||u.startsWith('data:')||u.startsWith('blob:')),'UI must not request online imagery or CDNs');
-  await writeFile(path.join(artifact,'ui-report.json'),JSON.stringify({passed:true,browser:version.Browser,liveImagery:true,workerBusy:status.busy,coverage:status.published_sources,tileRequests:tileRequests.length,checks:['actual native chip','visible XYZ imagery','zoom level requests','read-only busy rejection','authentication and origin checks','selection and footprint','overlap retention','previous/next','context','snapshot coverage','4 viewports','no external resource requests'],runtimeErrors},null,2));
-  console.log('Live imagery UI verified, including busy-worker rejection and intercepted result selection. No GPU model loaded.');
+  await writeFile(path.join(artifact,'ui-report.json'),JSON.stringify({passed:true,browser:version.Browser,liveImagery:true,workerBusy:status.busy,coverage:status.published_sources,tileRequests:tileRequests.length,checks:['actual native chip','visible XYZ imagery','zoom level requests','intercepted search, model and history actions','authentication and origin checks','selection and footprint','overlap retention','previous/next','context','snapshot coverage','4 viewports','no external resource requests'],runtimeErrors},null,2));
+  console.log('Live imagery UI verified with intercepted search, model and history actions.');
 }catch(error){
   if(pageSocket?.readyState===WebSocket.OPEN){
-    try{await screenshot('failure');await writeFile(path.join(artifact,'failure.json'),JSON.stringify({error:String(error),runtimeErrors,ui:await evaluate("({notice:document.getElementById('notice')?.textContent,status:document.getElementById('coverage-text')?.textContent,tiles:document.querySelectorAll('.leaflet-tile').length,loaded:document.querySelectorAll('.leaflet-tile-loaded').length})")},null,2));}catch{}
+    try{await screenshot('failure');await writeFile(path.join(artifact,'failure.json'),JSON.stringify({error:String(error),runtimeErrors,unexpectedWrites,ui:await evaluate("({notice:document.getElementById('notice')?.textContent,status:document.getElementById('coverage-text')?.textContent,tiles:document.querySelectorAll('.leaflet-tile').length,loaded:document.querySelectorAll('.leaflet-tile-loaded').length})")},null,2));}catch{}
   }
   throw error;
 }finally{
   if(browserSocket?.readyState===WebSocket.OPEN){try{await request(browserSocket,'Browser.close');}catch{}browserSocket.close();}pageSocket?.close();
   if(edge&&edge.exitCode===null)edge.kill();
-  if(session&&!reuseService){try{await api('/api/shutdown',{});}catch{}}
+  if(service&&session){
+    try{await fetch(`${origin}/api/shutdown`,{
+      method:'POST',headers:{Authorization:`Bearer ${session.token}`,'Content-Type':'application/json'},body:'{}',
+    });}catch{}
+  }
   if(service&&service.exitCode===null){await Promise.race([new Promise(resolve=>service.once('exit',resolve)),delay(7000)]);if(service.exitCode===null)service.kill();}
   await writeFile(path.join(artifact,'ui-service.log'),serviceLog);
 }

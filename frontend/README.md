@@ -334,12 +334,13 @@ node .\frontend\tests\verify-zoom.mjs
 These use installed Edge and the actual local TIFFs for a small area. They check
 visible XYZ tile loading, zoom requests, map-click native previews, existing
 compatible CLI search results, footprint/card/cluster selection, context,
-previous/next, partial coverage, active-worker query rejection, API access
-checks, local-only resources, runtime errors, and 1440 × 960 / 1093 × 720 /
-1920 × 1080 / 900 × 700 viewports. Test-only search fixtures are intercepted in
-the browser; they are never published into the real collection. Ignored
-screenshots/report are in `frontend/tests/artifacts/`. This verifies CSS viewport
-adaptation, not all physical Windows monitor/DPI combinations.
+previous/next, partial coverage, API access checks, local-only resources,
+runtime errors, and 1440 × 960 / 1093 × 720 / 1920 × 1080 / 900 × 700 viewports.
+The live UI check intercepts search, model, history cleanup, and overview
+preparation requests before they reach the service. Offline service tests
+cover active-worker query rejection. Ignored screenshots and reports are in
+`frontend/tests/artifacts/`. This verifies CSS viewport adaptation for the four
+listed viewport sizes.
 
 The zoom check serves the current build through a read-only proxy to local
 imagery. It can reuse an open desktop without restarting it or running GPU
