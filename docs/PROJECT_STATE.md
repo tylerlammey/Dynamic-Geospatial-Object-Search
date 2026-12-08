@@ -1,16 +1,63 @@
 # Current project state
 
-Last verified: **2026-10-14**, on the existing Windows checkout. This is a
-handoff snapshot, not a live status report. Read [../AGENTS.md](../AGENTS.md)
-for permanent constraints. Check configuration, manifests, collection catalogs,
-and active OS locks before acting. Update this document after material changes.
+Semester handoff verified **2026-12-08** on the existing Windows checkout.
+Use live configuration, manifests, collection catalogs, and OS locks to confirm
+the state of a running job. See [../AGENTS.md](../AGENTS.md) for operating
+constraints and update this handoff after material changes.
+
+## Fall 2026 handoff
+
+The [semester poster](dynamic-geospatial-object-search-poster.pdf) shows the
+desktop workflow, indexed retrieval results, and LLMDet examples. To try the UI
+with generated imagery and mock searches, follow the
+[synthetic demo setup](DEVELOPMENT.md#synthetic-ui-and-fixtures) and run
+`.\frontend\scripts\dev-synthetic.ps1` from the repository root. On the
+configured NYS checkout, use `.\frontend\scripts\launch.ps1` for real imagery.
+
+The desktop now keeps bookmark navigation tied to the active result list.
+Search status and result reads retry after a brief interruption. After the
+automatic retries are exhausted, **Retry search status** checks the original
+task. The live imagery check intercepts search, model, history cleanup, and
+overview preparation requests from page startup. The
+[offline busy-worker test](../frontend/tests/test_model_residency.py) covers
+rejection of queries while the backend is busy.
+
+### Verification
+
+Local validation of code revision `e2737a24c14cf5aae16913feedc3086c7069e351`
+passed on December 8. Offline mode ran 113 backend and 64 frontend service
+tests with zero skips, plus Ruff, TypeScript, and the UI build. Docs mode passed.
+The synthetic Edge check verified bookmark navigation and recovery from injected
+progress and result read failures. The live imagery check loaded real tiles
+and previews, exercised simulated workflows, and verified four viewport sizes.
+GitHub Actions passed the Windows offline, Docs, and synthetic Edge checks on
+the same revision. [GitHub Actions run](https://github.com/tylerlammey/Dynamic-Geospatial-Object-Search/actions/runs/48187485950)
+
+The November runs below remain the reference for GPU and detector measurements.
+
+`scripts/doctor.ps1` observed complete base and supplement catalogs and idle
+ownership locks on the local checkout. The counts below come from those
+catalogs.
+
+### Next evaluation
+
+The main research question for the next semester is how well retrieval finds
+relevant locations and how well detector boxes match labeled objects on held-out
+aerial imagery. Follow the
+[ground-truth benchmark proposal](../PROJECT_IMPROVEMENTS.md#ground-truth-retrieval-benchmarks-2026-10-14)
+to measure ranked retrieval and detector precision and recall using independent
+labels. The [index measurements](nys-search-index.md#statewide-measurements)
+quantify agreement with exact vector ranking, and the
+[detector guide](nys-object-detection.md#measurement-and-limitations) describes
+the exploratory tile review.
 
 ## What exists
 
 Local semantic search over NYS aerial imagery, with an Electron desktop map,
-native-chip inspector, saved searches, and GPU model preload. Agent-development
-improvements and standalone model-selection benchmarks are now on `main`.
-`prototyping` was previously merged and removed.
+native-chip inspector, saved searches, bookmarks, and GPU model preload.
+Optional LLMDet detection checks retrieved native chips and shows object boxes
+on the map. The standalone model-selection benchmarks and isolated developer
+workflow are on `main`.
 
 | Collection | Source TIFFs | Published vectors | Local state |
 | --- | ---: | ---: | --- |
@@ -133,13 +180,10 @@ order; the regression covers both validation and diagnostics under Windows
 PowerShell and PowerShell 7 when installed.
 
 The 2026-10-14 [test audit](TEST_AUDIT.md) reviewed all 140 Python methods,
-three browser programs, and CI/tooling. It found useful layered overlap rather
-than duplicate cases to delete, with missing boundary/adversarial coverage and
-several weak assertions/reporting claims. Its proposed runtime/test changes
-remain recommendations. The live UI check's conditional real search probe can
-race a finishing owner and start GPU inference; avoid that check during such
-ownership transitions until the probe is removed. Root guidance now requires
-waiting for local results and exact-pushed-revision GitHub test outcomes.
+three browser programs, and CI/tooling. It identified missing boundary coverage
+and several assertions that needed stronger evidence. The December live UI
+check removed the conditional search probe identified in the audit. The audit
+records the remaining recommendations.
 
 ## Known limitations and discussed next steps
 
