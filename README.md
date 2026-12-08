@@ -4,6 +4,28 @@ Semantic text search over New York State's 2022 NAIP aerial imagery. Sources
 are native 0.6 m/pixel RGB GeoTIFFs. GeoRSCLIP encodes 256 x 256 pixel chips
 (153.6 x 153.6 meters), using a 192-pixel stride for **25% overlap**.
 
+## Fall 2026 project results
+
+The desktop app searches **12.2 million chips** across the 2022 base collection
+and the separate 2021-release gap-fill supplement. You can inspect native
+imagery on the map, revisit saved searches, and bookmark chips. Optional
+LLMDet detection draws object boxes on retrieved chips. See the
+[semester poster](docs/dynamic-geospatial-object-search-poster.pdf) for
+example searches.
+
+On the 11.99-million-vector base collection, median retrieval was **6.28 s**
+for Balanced indexed search across 12 phrases and **101.61 s** for three
+independently timed exact scans. Balanced recovered an average of **99.75%**
+of exact top-100 chips. These figures measure vector retrieval.
+[Benchmark methodology](docs/nys-search-index.md#statewide-measurements) ·
+[Detector evaluation](docs/nys-object-detection.md#measurement-and-limitations)
+
+Try the [synthetic desktop workflow](docs/DEVELOPMENT.md#synthetic-ui-and-fixtures)
+with generated imagery and mock search results. It runs without the statewide
+dataset, model checkpoints, or a GPU.
+
+## Develop without project data
+
 For a new development task, start with the [current project state](docs/PROJECT_STATE.md)
 and the repository's [agent guide](AGENTS.md). Frontend-specific instructions
 are in [frontend/AGENTS.md](frontend/AGENTS.md).
